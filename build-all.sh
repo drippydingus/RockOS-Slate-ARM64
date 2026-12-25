@@ -157,11 +157,18 @@ if [ ! -d "$ROOTFS_DIR" ]; then
     mkdir -p /tmp/debootstrap-work
     cd /tmp/debootstrap-work
     if ! command -v debootstrap &>/dev/null; then
+        # Clean up any broken previous extraction
+        rm -rf /tmp/debootstrap-work/dbd
+        mkdir -p /tmp/debootstrap-work
+        cd /tmp/debootstrap-work
         wget -q "http://ftp.debian.org/debian/pool/main/d/debootstrap/debootstrap_1.0.145_all.deb" -O debootstrap.deb
         dpkg-deb -x debootstrap.deb /tmp/debootstrap-work/dbd
+        cd "$OUT_DIR"
         DEBOOTSTRAP_DIR="/tmp/debootstrap-work/dbd/usr/share/debootstrap"
         DEBOOTSTRAP_BIN="/tmp/debootstrap-work/dbd/usr/sbin/debootstrap"
-        sed -i '631,640d' "$DEBOOTSTRAP_BIN" 2>/dev/null || true
+        # Remove root check (pattern-based, not line-number based)
+        sed -i '/debootstrap can only run as root/d' "$DEBOOTSTRAP_BIN"
+        sed -i '/if in_path id && \[ "\$(id -u)" -ne 0 \]; then/,/^fi$/d' "$DEBOOTSTRAP_BIN"
     else
         DEBOOTSTRAP_DIR=""
         DEBOOTSTRAP_BIN="debootstrap"
