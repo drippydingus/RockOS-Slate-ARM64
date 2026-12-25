@@ -67,22 +67,79 @@ if [ ! -d "$ROOTFS_AMD64" ]; then
 fi
 
 # ============================================================================
-# Step 3: Extract rmx2185.tar (boot.img + modules + firmware)
+# Step 3: Find/extract rmx2185.tar (boot.img + modules + firmware)
 # ============================================================================
-echo "=== Step 3: Extracting rmx2185.tar ==="
-RMMX_DIR="$OUT_DIR/rmx2185"
-if [ ! -d "$RMMX_DIR" ]; then
-    mkdir -p "$RMMX_DIR"
-    tar -xf "$RMMX_TAR" -C "$RMMX_DIR"
-    echo "  Extracted"
+echo "=== Step 3: Locating rmx2185 data ==="
+RMMX_DIR=""
+
+# Check if already extracted in common locations
+for cand in "$OUT_DIR/rmx2185" "$HOME/tmp" "$HOME/rmx2185" "./rmx2185" "/tmp/rmx2185"; do
+    if [ -f "$cand/sdcard/boot.img" ]; then
+        RMMX_DIR="$cand"
+        echo "  Found extracted data at $RMMX_DIR"
+        break
+    elif [ -f "$cand/boot.img" ]; then
+        RMMX_DIR="$cand"
+        echo "  Found extracted data at $RMMX_DIR"
+        break
+    fi
+done
+
+# If not found, try to extract from tar
+if [ -z "$RMMX_DIR" ]; then
+    if [ -f "$RMMX_TAR" ]; then
+        RMMX_DIR="$OUT_DIR/rmx2185"
+        mkdir -p "$RMMX_DIR"
+        tar -xf "$RMMX_TAR" -C "$RMMX_DIR"
+        echo "  Extracted from $RMMX_TAR"
+    else
+        # Search for rmx2185.tar
+        FOUND_TAR=$(find / -name "rmx2185.tar" 2>/dev/null | head -1)
+        if [ -n "$FOUND_TAR" ]; then
+            RMMX_DIR="$OUT_DIR/rmx2185"
+            mkdir -p "$RMMX_DIR"
+            tar -xf "$FOUND_TAR" -C "$RMMX_DIR"
+            echo "  Extracted from $FOUND_TAR"
+        else
+            echo "  ERROR: rmx2185.tar not found"
+            exit 1
+        fi
+    fi
 fi
 
-# Parse boot.img
-BOOT_IMG="$RMMX_DIR/sdcard/boot.img"
-if [ ! -f "$BOOT_IMG" ]; then
-    echo "  ERROR: boot.img not found in $RMMX_TAR"
+# Find boot.img
+BOOT_IMG=""
+for cand in "$RMMX_DIR/sdcard/boot.img" "$RMMX_DIR/boot.img"; do
+    if [ -f "$cand" ]; then
+        BOOT_IMG="$cand"
+        break
+    fi
+done
+if [ -z "$BOOT_IMG" ]; then
+    echo "  ERROR: boot.img not found in $RMMX_DIR"
     exit 1
 fi
+echo "  Found boot.img at $BOOT_IMG"
+
+# Find modules
+MODULES_DIR=""
+for cand in "$RMMX_DIR/vendor/lib/modules" "$RMMX_DIR/lib/modules"; do
+    if [ -d "$cand" ]; then
+        MODULES_DIR="$cand"
+        break
+    fi
+done
+echo "  Found modules at $MODULES_DIR"
+
+# Find firmware
+FIRMWARE_TAR=""
+for cand in "$RMMX_DIR/sdcard/firmware.tar" "$RMMX_DIR/firmware.tar"; do
+    if [ -f "$cand" ]; then
+        FIRMWARE_TAR="$cand"
+        break
+    fi
+done
+echo "  Found firmware at ${FIRMWARE_TAR:-not found}"
 
 # Use the included perl script to parse boot.img
 if [ -f "$SCRIPT_DIR/parse-boot.pl" ]; then
@@ -171,9 +228,9 @@ chmod 755 "$ROOTFS_DIR/usr/local/bin/firefox-esr"
 echo "=== Step 7: Adding kernel modules ==="
 KVER="4.19.128-MinatiKernel-Karashi-2.0"
 mkdir -p "$ROOTFS_DIR/lib/modules/$KVER"
-if [ -d "$RMMX_DIR/vendor/lib/modules" ]; then
-    cp -a "$RMMX_DIR/vendor/lib/modules/"*.ko "$ROOTFS_DIR/lib/modules/$KVER/" 2>/dev/null || true
-    cp -a "$RMMX_DIR/vendor/lib/modules"/modules.* "$ROOTFS_DIR/lib/modules/$KVER/" 2>/dev/null || true
+if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ]; then
+    cp -a "$MODULES_DIR/"*.ko "$ROOTFS_DIR/lib/modules/$KVER/" 2>/dev/null || true
+    cp -a "$MODULES_DIR"/modules.* "$ROOTFS_DIR/lib/modules/$KVER/" 2>/dev/null || true
     echo "  Modules copied"
 fi
 
@@ -182,9 +239,9 @@ fi
 # ============================================================================
 echo "=== Step 8: Adding firmware ==="
 FIRMWARE_DIR="$OUT_DIR/firmware"
-if [ -f "$RMMX_DIR/sdcard/firmware.tar" ] 2>/dev/null; then
+if [ -n "$FIRMWARE_TAR" ] && [ -f "$FIRMWARE_TAR" ]; then
     mkdir -p "$FIRMWARE_DIR"
-    tar -xf "$RMMX_DIR/sdcard/firmware.tar" -C "$FIRMWARE_DIR" 2>/dev/null || true
+    tar -xf "$FIRMWARE_TAR" -C "$FIRMWARE_DIR" 2>/dev/null || true
 fi
 # Also check if firmware.tar was in the tar root
 if [ -f "$RMMX_DIR/firmware.tar" ]; then
@@ -259,16 +316,46 @@ gzip -c "$OUT_DIR/initramfs.cpio" > "$OUT_DIR/initramfs.cpio.gz"
 # Step 10: Repack boot image
 # ============================================================================
 echo "=== Step 10: Repacking boot image ==="
-KERNEL="$RMMX_DIR/sdcard/boot.img"
-# Extract kernel from boot.img (already done earlier, use extracted)
-if [ -f "$RMMX_DIR/extracted/kernel" ]; then
-    KERNEL_GZ="$OUT_DIR/kernel.gz"
-    gzip -c "$RMMX_DIR/extracted/kernel" > "$KERNEL_GZ"
-else
-    echo "  WARNING: extracted kernel not found, using original boot.img"
-    KERNEL_GZ="$RMMX_DIR/sdcard/boot.img"
+# Extract kernel from boot.img
+EXTRACTED_DIR="$OUT_DIR/extracted"
+mkdir -p "$EXTRACTED_DIR"
+if [ ! -f "$EXTRACTED_DIR/kernel" ]; then
+    perl -e '
+        my $f = shift;
+        open my $fh, "<:raw", $f or die $!;
+        read $fh, my $hdr, 2048;
+        my $ksz = unpack("V", substr($hdr,8,4));
+        my $ps = unpack("V", substr($hdr,36,4));
+        seek $fh, $ps, 0;
+        read $fh, my $k, $ksz;
+        open my $o, ">:raw", shift; print $o $k; close $o;
+        print "kernel extracted: $ksz bytes\n";
+    ' "$BOOT_IMG" "$EXTRACTED_DIR/kernel"
 fi
-DTB="$RMMX_DIR/dtb.img"
+if [ ! -f "$EXTRACTED_DIR/dtb.img" ]; then
+    perl -e '
+        my $f = shift;
+        open my $fh, "<:raw", $f or die $!;
+        read $fh, my $hdr, 2048;
+        my $ksz = unpack("V", substr($hdr,8,4));
+        my $rsz = unpack("V", substr($hdr,16,4));
+        my $ps = unpack("V", substr($hdr,36,4));
+        my $hv = unpack("V", substr($hdr,40,4));
+        my $koff = $ps;
+        my $roff = $koff + int(($ksz+$ps-1)/$ps)*$ps;
+        my $soff = $roff + int(($rsz+$ps-1)/$ps)*$ps;
+        my $dtoff = $soff;
+        my $dsz = 0;
+        if ($hv >= 2) { $dsz = unpack("V", substr($hdr,1648,4)); }
+        seek $fh, $dtoff, 0;
+        read $fh, my $d, $dsz;
+        open my $o, ">:raw", shift; print $o $d; close $o;
+        print "dtb extracted: $dsz bytes\n";
+    ' "$BOOT_IMG" "$EXTRACTED_DIR/dtb.img"
+fi
+KERNEL_GZ="$OUT_DIR/kernel.gz"
+gzip -c "$EXTRACTED_DIR/kernel" > "$KERNEL_GZ"
+DTB="$EXTRACTED_DIR/dtb.img"
 CMDLINE="bootopt=64S3,32N2,64N2 androidboot.init_fatal_reboot_target=recovery buildvariant=userdebug androidboot.hardware=mt6765 androidboot.verifiedbootstate=orange root=/dev/block/by-name/linuxroot rootwait"
 perl "$SCRIPT_DIR/mkbootimg.pl" "$KERNEL_GZ" "$OUT_DIR/initramfs.cpio.gz" "$DTB" "$OUT_DIR/boot-new.img" "$CMDLINE" 0x40080000 2048 0 2
 
